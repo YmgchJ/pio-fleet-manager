@@ -98,9 +98,19 @@ def omega_for_agent(agent_id: int, params: dict[str, Any] | None = None) -> floa
     return float(p.get("default_omega_odd", 2.50 * math.pi))
 
 
+def _current_observer_scalars(agent_id: int, params: dict[str, Any]) -> tuple[float, float]:
+    obs = params.get("current_observer") or {}
+    by_agent = obs.get("by_agent") or {}
+    row = by_agent.get(str(agent_id)) or by_agent.get(agent_id) or {}
+    center = float(row.get("center_mA", 0.0))
+    width = float(row.get("width_mA", 0.0))
+    return center, width
+
+
 def build_param_payload(agent_id: int, params: dict[str, Any] | None = None) -> str:
     p = effective_prc_params(params or load_sync_params())
     omega = omega_for_agent(agent_id, p)
+    cur_center, cur_width = _current_observer_scalars(agent_id, p)
     source_name = "current" if bool(p.get("current_only", False)) else str(
         p.get("feedback_source", "flex")
     ).lower()
@@ -125,7 +135,43 @@ def build_param_payload(agent_id: int, params: dict[str, Any] | None = None) -> 
         b_key = f"prc_b{n}"
         fields.append(f"{a_key}:{float(p.get(a_key, 0.0)):.6f}")
         fields.append(f"{b_key}:{float(p.get(b_key, 0.0)):.6f}")
-    return ",".join(fields)
+    if cur_width > 0.0:
+        fields.append(f"cur_center:{cur_center:.6f}")
+        fields.append(f"cur_width:{cur_width:.6f}")
+        cycles = (p.get("current_observer") or {}).get("phase_cycles", 1)
+        if isinstance(cycles, bool) or cycles not in (1, 2):
+            raise ValueError("phase_cycles must be 1 or 2")
+        fields.append(f"cur_cycles:{cycles}")
+        ma = (p.get("current_observer") or {}).get("ma_samples", 5)
+        if isinstance(ma, bool) or ma not in (1, 5) or (ma == 1 and cycles != 1):
+            raise ValueError("current ma_samples must be 1 or 5; raw requires phase_cycles=1")
+        fields.append(f"cur_ma:{ma}")
+    dual=p.get('dual_controller') or {}
+    if str(dual.get('profile','')).startswith('rtau_'):
+        # R-tau FW configures itself from these at boot (survives OTA reboot).
+        fields.append(f"dual_profile:{dual['profile']}")
+        cal=dual.get('calibration') or {}
+        if cal.get('calibration_id'):
+            fields.append(f"dual_cal:{cal['calibration_id']}")
+    flex=p.get('flex_observer')
+    if flex is not None:
+        if flex.get('mode')=='rolling_p10_p90':
+            if source_name!='flex' or flex.get('unit')!='raw_adc12' or flex.get('window_samples')!=1000 or flex.get('clip') is not True:
+                raise ValueError('移動正規化は曲げ専用・1000点P10/P90・clipありに限定します')
+            fields.append('flex_fixed:0')
+            payload=",".join(fields)
+            if len(payload.encode())>=1024:raise ValueError('FWパラメータ受信容量を超えています')
+            return payload
+        if flex.get('mode')!='fixed_affine' or flex.get('unit')!='log_a2_byte' or flex.get('clip') is not False:
+            raise ValueError('曲げ入力はlog_a2_byte・固定アフィン・clipなしに限定します')
+        row=(flex.get('by_agent') or {}).get(str(agent_id),{})
+        center,width=float(row['center']),float(row['width'])
+        if not math.isfinite(center) or not math.isfinite(width) or width<=0:
+            raise ValueError('曲げ固定中心・幅が不正です')
+        fields.extend(['flex_fixed:1',f'flex_center:{center:.6f}',f'flex_width:{width:.6f}'])
+    payload=",".join(fields)
+    if len(payload.encode())>=1024:raise ValueError('FWパラメータ受信容量を超えています')
+    return payload
 
 
 def parse_param_payload(payload: str) -> dict[str, Any]:
@@ -147,6 +193,8 @@ def parse_param_payload(payload: str) -> dict[str, Any]:
             out["z_mode"] = {v: k for k, v in Z_MODES.items()}.get(z_int, str(z_int))
         elif key in ("stop_id", "stop_delay", "prc_n"):
             out[key] = int(float(val))
+        elif key in ("cur_center", "cur_width"):
+            out[key] = float(val)
         else:
             try:
                 out[key] = float(val)

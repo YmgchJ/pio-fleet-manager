@@ -31,7 +31,7 @@ def _build_experiment_conditions(
         if value is not None:
             omega_by_agent[str(aid)] = float(value)
 
-    return {
+    result = {
         "experiment_name": ctx.get("name") or params.get("name"),
         "agents": agent_ids,
         "paddle": ctx.get("paddle"),
@@ -92,6 +92,19 @@ def _build_experiment_conditions(
         },
         "preflight_status_at_upload": _agent_status_snapshot(agents, agent_ids),
     }
+    if params.get('flex_observer'):
+        result['feedback'].update(interaction_law='u=kappa*Z(psi)*(a2_domain_flex-c)/d',
+            flex_observer=params['flex_observer'],
+            flex_sensor=dict(physically_present=True,sampled_in_firmware=True,used_in_feedback=True,
+                firmware_compile_flag='SYNC_CURRENT_ONLY=0',status_flex_used_expected=1,
+                log_column_a2='clamp(rawADC<<2,0,4095)>>4; exact input domain for fixed normalization'))
+        result['log']['columns']['a2']='Curve input before fixed affine normalization; clamp(rawADC<<2,0,4095)>>4'
+        result['evaluation']=ctx.get('research_plan',{})
+        if params['flex_observer'].get('mode')=='rolling_p10_p90':
+            result['feedback']['interaction_law']='u=kappa*Z(psi)*clip((rawADC-P10)/(P90-P10)-0.5,-0.5,0.5); moving1000control samples'
+            result['feedback']['flex_sensor']['log_column_a2']='Legacy encoded byte; control uses rawADC before this quantization/clipping'
+            result['log']['columns']['a2']='clamp(rawADC<<2,0,4095)>>4; not the normalized rolling-control signal;25Hz cannot reconstruct500Hz moving window exactly'
+    return result
 
 
 def _agent_status_snapshot(agents: dict[str, Any], agent_ids: list[int]) -> dict[str, Any]:
@@ -137,6 +150,7 @@ class SessionMetadataRecorder:
                 "status_recording": None,
                 "log_end": None,
                 "experiment_events": [],
+                "packet_clock_samples": [],
             }
         return self._agents[agent_id]
 
@@ -239,6 +253,21 @@ class SessionMetadataRecorder:
                     del self._pending_events[:-128]
                 return
             self._agent_bucket(agent_id)["experiment_events"].append(entry)
+
+    def record_packet_clock(self, agent_id: int, send_micros32: int,
+                            received_epoch_s: float, first_micros24: int,
+                            last_micros24: int, records: int) -> None:
+        """Retain one-way timing evidence; it does not prove synchronized clocks."""
+        with self._lock:
+            if self._session_id is None:
+                return
+            samples = self._agent_bucket(agent_id)["packet_clock_samples"]
+            if len(samples) < 4096:
+                samples.append({"send_micros32": int(send_micros32),
+                                "received_epoch_s": float(received_epoch_s),
+                                "first_micros24": int(first_micros24),
+                                "last_micros24": int(last_micros24),
+                                "records": int(records)})
 
     def record_log_end(
         self,
