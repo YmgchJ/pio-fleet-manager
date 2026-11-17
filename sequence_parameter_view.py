@@ -45,6 +45,8 @@ def parameter_view(plan, targets):
         raw_current=obs.get('ma_samples')==1
         if raw_current:expected_path='current_50hz_raw_fixed_affine'
         process_label='MAなし・固定正規化' if raw_current else 'MA5・固定正規化'
+        if str((params.get('dual_controller') or {}).get('profile','')).startswith('rtau_'):
+            expected_path='rtau60_rolling_flex_fixed_current_ma5'   # R-tau FW: rolling flex + MA5 fixed current
         # Match symbolic input paths without interpreting missing telemetry as agreement.
         cells=[]
         for aid in ids:

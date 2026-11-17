@@ -18,8 +18,12 @@ from current_zopt_plan import ROOT, activate_preset
 # Partner robot: ID13 was replaced by ID14 on 2026-11-13 (ID13 bend sensor failed).
 # ID14 reuses ID13's design values (Z, current width/center, raw-mA reference surface);
 # the pre-run calibration corrects only the current center.
-REF, PARTNER, SOURCE_PARTNER = 12, 14, 13
+# Reference robot: ID12 bend sensor failed on 2026-11-16; ID8 takes over (ID6 bend bad, ID2 bend swing too small) and reuses ID12's
+# design values (modules treated as equivalent, no re-identification; user decision 2026-11-16).
+REF, PARTNER = 8, 14
+SOURCE_REF, SOURCE_PARTNER = 12, 13
 AGENTS = (REF, PARTNER)
+DESIGN_SOURCE = {REF: SOURCE_REF, PARTNER: SOURCE_PARTNER}   # robot -> robot whose design values it reuses
 
 CAL_ID = 'rtau60_calibration_v1'
 TAU_ID = 'rtau60_tau_v1'
@@ -86,22 +90,25 @@ def build_id():
 
 
 def _remap_partner(doc):
-    """Rename ID13 keys/values of the current-offset documents to the partner robot."""
-    src, dst = SOURCE_PARTNER, PARTNER
-    if src == dst:
+    """Rename design-source IDs (12, 13) of the current-offset documents to the robots in use."""
+    m = {src: dst for dst, src in DESIGN_SOURCE.items() if src != dst}
+    if not m:
         return doc
+    ms = {str(k): str(v) for k, v in m.items()}
     def walk(x):
         if isinstance(x, dict):
-            return {(str(dst) if k == str(src) else dst if k == src else k): walk(v) for k, v in x.items()}
+            return {(ms.get(k, k) if isinstance(k, str) else m.get(k, k) if isinstance(k, int) else k): walk(v)
+                    for k, v in x.items()}
         if isinstance(x, list):
             return [walk(v) for v in x]
         return x
     doc = walk(doc)
     for key in ('agents', 'agent_ids'):
         if key in doc:
-            doc[key] = [dst if a == src else a for a in doc[key]]
-    if doc.get('phase_partner_agent') == src:
-        doc['phase_partner_agent'] = dst
+            doc[key] = [m.get(a, a) for a in doc[key]]
+    for key in ('phase_reference_agent', 'phase_partner_agent'):
+        if doc.get(key) in m:
+            doc[key] = m[doc[key]]
     return doc
 
 
@@ -120,11 +127,12 @@ def documents(pid):
              phase_reference_agent=REF, phase_partner_agent=PARTNER, phase_difference_definition=f'phi{PARTNER}-phi{REF}')
     m = dict(id=rid, preset_id=pid, paddle_mm=60, kind=kind, dual_profile=KINDS[kind], agents=list(AGENTS),
              partner_design_source=f'ID{SOURCE_PARTNER} values reused for ID{PARTNER}',
+             reference_design_source=f'ID{SOURCE_REF} values reused for ID{REF}',
              bend_observer='rolling_1000sample_p10_p90_500hz (Lab MTG)', current_observer='MA5_50hz_fixed_affine_pre_run_center',
              design_sha256=hashlib.sha256(DESIGN.read_bytes()).hexdigest(), expected_fw_build=build_id(),
              calibration_scope='one calibration per Z, shared by tau10/base7/extra6; recalibrate after reboot')
     if block == 'tau10':
-        ref = float(s['trial_phase_offsets_rad'][str(REF)][3])          # Delta omega 0 starting phase of ID12
+        ref = float(s['trial_phase_offsets_rad'][str(REF)][3])          # Delta omega 0 starting phase of the reference robot
         s.update(sequence_type='phase_sweep', trial_duration_ms=60000, sequence_log_hz=25,
                  analysis_window_start_s=10., analysis_window_end_s=60.,
                  phase_differences_rad=[math.radians(a) % math.tau for a in TAU_ANGLES],
@@ -155,7 +163,7 @@ def _ident_documents():
              delta_omega_rad=[s['delta_omega_rad'][0]] * n, delta_omega_labels=[f'open_loop_rep{j + 1}' for j in range(n)],
              trial_phase_offsets_rad={k: [v[0]] * n for k, v in s['trial_phase_offsets_rad'].items()})
     s['research_plan'].update(id=IDENT_ID, preset_id='ident_x3', kind='ident', dual_profile=KINDS['A'],
-                              purpose=f'compare coupling (S) of ID{REF}/{PARTNER} with ID{REF}/{SOURCE_PARTNER}')
+                              purpose=f'compare coupling (S) of ID{REF}/{PARTNER} with ID{SOURCE_REF}/{SOURCE_PARTNER}')
     s['parameter_file'] = str((CATALOG / 'params_ident_x3.yaml').relative_to(ROOT))
     return s, p
 
@@ -209,7 +217,7 @@ def estimate(path):
         pt, pp, _ = series[PARTNER if aid == REF else REF]
         mask = (t >= 10) & (t <= 50)
         q = np.interp(t[mask], pt, pp)
-        src = SOURCE_PARTNER if aid == PARTNER else aid
+        src = DESIGN_SOURCE[aid]
         coeff = np.mean([raw[f'raw_mA_60_{src}_{h}'] for h in range(1, 11)], axis=0)
         pred = np.einsum('ni,ij,nj->n', offset.basis(p[mask]), coeff, offset.basis(q))
         b = base['current_observer']['by_agent'][str(aid)]
